@@ -39,6 +39,9 @@ const settingsSchema = new mongoose.Schema({
   cashfreeAppId: { type: String, default: '' },
   cashfreeSecretKey: { type: String, default: '' },
   cashfreeEnvironment: { type: String, enum: ['sandbox', 'production'], default: 'sandbox' },
+  // Instant Services / NeoAPI
+  neoapiBaseUrl: { type: String, default: 'https://core.neoapi.io', trim: true },
+  neoapiApiKey: { type: String, default: '', trim: true },
   // Manual Payment
   manualPaymentQR: { type: String, default: '' },
   manualPaymentQRKey: { type: String, default: '' },

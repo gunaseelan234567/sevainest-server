@@ -1,9 +1,10 @@
 const axios = require('axios');
+const Settings = require('../../models/Settings');
 const logger = require('../../utils/logger');
 
 /**
  * Execute request to NeoAPI.
- * Securely handles the API key and performs execution.
+ * Uses neoapiApiKey and neoapiBaseUrl configured by Admin in Portal Settings.
  * If credentials are not configured or set to mock keys, returns a simulated response.
  *
  * @param {String} endpoint - The NeoAPI endpoint path (e.g. /v1/aadhaar/verify)
@@ -12,17 +13,26 @@ const logger = require('../../utils/logger');
  * @returns {Promise<Object>} - API response
  */
 exports.executeService = async (endpoint, method = 'POST', data = {}) => {
-  const apiKey = process.env.NEOAPI_API_KEY;
-  const baseUrl = process.env.NEOAPI_BASE_URL || 'https://core.neoapi.io';
+  const dbSettings = await Settings.findOne({ key: 'portal' })
+    .select('neoapiApiKey neoapiBaseUrl')
+    .lean();
+
+  const apiKey = typeof dbSettings?.neoapiApiKey === 'string' ? dbSettings.neoapiApiKey.trim() : '';
+  const baseUrl = typeof dbSettings?.neoapiBaseUrl === 'string' ? dbSettings.neoapiBaseUrl.trim() : '';
+  const isMockMode = !apiKey || apiKey === 'test_api_key' || apiKey === 'mock';
 
   // Construct absolute URL
   let url = endpoint;
   if (!url.startsWith('http://') && !url.startsWith('https://')) {
-    url = `${baseUrl.replace(/\/$/, '')}/${endpoint.replace(/^\//, '')}`;
+    if (!isMockMode && !baseUrl) {
+      throw new Error('Instant API Base URL is not configured in Admin Settings.');
+    }
+    const effectiveBaseUrl = baseUrl || 'https://core.neoapi.io';
+    url = `${effectiveBaseUrl.replace(/\/+$/, '')}/${endpoint.replace(/^\/+/, '')}`;
   }
 
   // Handle Mock Execution for development/testing
-  if (!apiKey || apiKey === 'test_api_key' || apiKey === 'mock') {
+  if (isMockMode) {
     logger.log(`[MOCK NEOAPI] Simulating request to: ${url} [${method}]`);
     logger.log(`[MOCK NEOAPI] Input Data (Masked):`, maskDummyValues(data));
 

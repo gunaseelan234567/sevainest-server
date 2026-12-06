@@ -62,6 +62,8 @@ exports.getSettings = async (req, res, next) => {
     if (!req.user || req.user.role !== 'admin') {
       delete settingsObj.razorpayKeySecret;
       delete settingsObj.cashfreeSecretKey;
+      delete settingsObj.neoapiApiKey;
+      delete settingsObj.neoapiBaseUrl;
     }
 
     res.status(200).json({ success: true, data: settingsObj });
@@ -85,14 +87,32 @@ exports.updateSettings = async (req, res, next) => {
       'agentRegistrationFee',
       'activePaymentGateway', 'razorpayKeyId', 'razorpayKeySecret',
       'cashfreeAppId', 'cashfreeSecretKey', 'cashfreeEnvironment',
+      'neoapiBaseUrl', 'neoapiApiKey',
       'manualPaymentQR', 'upiId', 'welcomeText', 'welcomeImage', 'categoryOrders'
     ];
+
+    if (req.body.neoapiBaseUrl !== undefined) {
+      const trimmedBaseUrl = String(req.body.neoapiBaseUrl).trim();
+      if (trimmedBaseUrl && !/^https?:\/\/.+/i.test(trimmedBaseUrl)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Instant API Base URL must start with http:// or https://'
+        });
+      }
+      req.body.neoapiBaseUrl = trimmedBaseUrl.replace(/\/+$/, '');
+    }
+
+    if (req.body.neoapiApiKey !== undefined) {
+      req.body.neoapiApiKey = String(req.body.neoapiApiKey).trim();
+    }
 
     allowed.forEach(field => {
       if (req.body[field] !== undefined) {
         if (field === 'categoryOrders') {
-          settings.set('categoryOrders', req.body.categoryOrders);
-          settings.markModified('categoryOrders');
+          if (typeof req.body.categoryOrders === 'object' && req.body.categoryOrders !== null) {
+            settings.set('categoryOrders', req.body.categoryOrders);
+            settings.markModified('categoryOrders');
+          }
         } else {
           settings[field] = req.body[field];
         }
