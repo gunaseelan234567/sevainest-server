@@ -7,6 +7,7 @@ const {
   restoreInstantService,
   getActiveInstantServices,
   executeInstantService,
+  testInstantService,
   getAgentHistory,
   getAgentHistoryDetail,
   getCategories,
@@ -41,6 +42,7 @@ router.get('/history/:id', authorize('agent'), getAgentHistoryDetail);
 // Admin Routes
 router.get('/all', authorize('admin'), getAllInstantServices);
 router.post('/', authorize('admin'), upload.single('image'), upload.validateBufferIntegrity, createInstantService);
+router.post('/:id/test', authorize('admin'), testInstantService);
 
 router
   .route('/:id')

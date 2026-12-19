@@ -83,7 +83,15 @@ const signServiceImage = async (srv) => {
 // Validate options schema for dynamic select parameter configurations
 const validateParameters = (parameters) => {
   if (!Array.isArray(parameters)) return;
+  const paramNames = new Set();
   for (const param of parameters) {
+    const pName = param.name ? String(param.name).trim() : '';
+    if (pName) {
+      if (paramNames.has(pName)) {
+        throw new Error(`Duplicate parameter name '${pName}' is not allowed.`);
+      }
+      paramNames.add(pName);
+    }
     if (param.type === 'select') {
       if (!param.options || !Array.isArray(param.options) || param.options.length === 0) {
         throw new Error(`Dropdown parameter '${param.label || param.name}' must contain at least one option.`);
@@ -343,6 +351,257 @@ exports.getActiveInstantServices = async (req, res, next) => {
   }
 };
 
+// Validate & build execution payload from dynamic service parameters
+function validateAndBuildExecutionData(parameters, formData) {
+  const paramsList = parameters || [];
+  const executionData = {};
+  for (const param of paramsList) {
+    const val = formData ? formData[param.name] : undefined;
+    if (param.required && (val === undefined || val === null || val === '')) {
+      const err = new Error(`Field '${param.label}' is required.`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (val !== undefined && val !== null && val !== '') {
+      const trimmedVal = String(val).trim();
+      if (param.type === 'select' && param.options && param.options.length > 0) {
+        const allowedValues = param.options.map(opt => (opt && typeof opt === 'object' ? opt.value : opt));
+        if (!allowedValues.includes(trimmedVal)) {
+          const err = new Error(`Invalid value selected for field '${param.label}'.`);
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+      executionData[param.name] = trimmedVal;
+    }
+  }
+  return executionData;
+}
+
+// Validate NeoAPI / NeoAPIX business-level status fields
+function validateProviderBusinessResponse(responsePayload) {
+  const hasSampleCodeFailure =
+    responsePayload &&
+    responsePayload.sampleCode !== undefined &&
+    responsePayload.sampleCode !== null &&
+    String(responsePayload.sampleCode).trim() !== '' &&
+    String(responsePayload.sampleCode).trim() !== '200';
+
+  if (
+    responsePayload &&
+    (responsePayload.success === false ||
+      responsePayload.status === 'failed' ||
+      responsePayload.error ||
+      hasSampleCodeFailure)
+  ) {
+    const rawMsg = responsePayload.Message || responsePayload.message || '';
+    const errDetail = responsePayload.error ? String(responsePayload.error) : '';
+    const combinedMsg =
+      errDetail && rawMsg && rawMsg.toLowerCase() !== errDetail.toLowerCase()
+        ? `${rawMsg}: ${errDetail}`
+        : errDetail || rawMsg || 'API provider returned a verification failure.';
+    const bizErr = new Error(combinedMsg);
+    bizErr.errorCode = 'PROVIDER_BUSINESS_ERROR';
+    bizErr.providerStatus = {
+      sampleCode: responsePayload.sampleCode,
+      Message: responsePayload.Message || responsePayload.message,
+      error: responsePayload.error,
+      status: responsePayload.status,
+      success: responsePayload.success,
+    };
+    bizErr.responseFieldNames = typeof responsePayload === 'object' ? Object.keys(responsePayload) : [];
+    throw bizErr;
+  }
+}
+
+// @desc    Test Instant Service execution (Admin only, no wallet deduction or transaction record)
+// @route   POST /api/instant-services/:id/test
+// @access  Private/Admin
+exports.testInstantService = async (req, res, next) => {
+  const startedAt = Date.now();
+  try {
+    const service = await InstantService.findById(req.params.id);
+    if (!service) {
+      return res.status(404).json({ success: false, message: 'Instant service not found.' });
+    }
+
+    let executionData;
+    try {
+      executionData = validateAndBuildExecutionData(service.parameters, req.body?.formData);
+    } catch (valErr) {
+      return res.status(valErr.statusCode || 400).json({ success: false, message: valErr.message });
+    }
+
+    const correlationId = `admin-test-${Date.now()}`;
+    let responsePayload;
+    try {
+      responsePayload = await neoapiClient.executeService(
+        service.endpoint,
+        service.method,
+        executionData,
+        { correlationId }
+      );
+      validateProviderBusinessResponse(responsePayload);
+    } catch (apiError) {
+      return res.status(502).json({
+        success: false,
+        message: apiError.message || 'API provider failed to execute test request.',
+        code: apiError.errorCode || 'PROVIDER_EXECUTION_FAILED',
+        diagnostics: {
+          correlationId,
+          durationMs: Date.now() - startedAt,
+          method: service.method,
+          endpoint: service.endpoint,
+          providerStatus: apiError.providerStatus || null,
+          responseFieldNames: apiError.responseFieldNames || [],
+        },
+      });
+    }
+
+    const { detectMimeAndType, isUrlSafe } = require('../services/file/documentProcessor');
+    const parseTestFile = async (val, fieldLabel, fieldType) => {
+      if (typeof val === 'string' && (val.startsWith('http://') || val.startsWith('https://'))) {
+        if (!(await isUrlSafe(val.trim()))) {
+          throw new Error(`SSRF Blocked: unsafe URL for '${fieldLabel}'`);
+        }
+        return { isTestFile: true, label: fieldLabel, type: fieldType, fileType: 'url', url: val.trim() };
+      }
+
+      let buffer;
+      if (Buffer.isBuffer(val)) {
+        buffer = val;
+      } else if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (trimmed.startsWith('data:')) {
+          const match = trimmed.match(/^data:([^;]+);base64,(.+)$/);
+          if (!match) throw new Error(`Invalid Data URI format for '${fieldLabel}'`);
+          buffer = Buffer.from(match[2], 'base64');
+        } else {
+          buffer = Buffer.from(trimmed.replace(/\s+/g, ''), 'base64');
+        }
+      } else {
+        throw new Error(`Unsupported file payload for '${fieldLabel}'`);
+      }
+
+      const detected = detectMimeAndType(buffer);
+      if (!detected) {
+        throw new Error(`Invalid or unsupported binary file signature for '${fieldLabel}'`);
+      }
+      return {
+        isTestFile: true,
+        label: fieldLabel,
+        type: fieldType,
+        fileType: detected.fileType,
+        mimeType: detected.mimeType,
+        size: buffer.length,
+        dataUri: `data:${detected.mimeType};base64,${buffer.toString('base64')}`,
+      };
+    };
+
+    const mappedResult = {};
+    const responseFields = service.responseFields || [];
+
+    if (responseFields.length === 0) {
+      Object.assign(mappedResult, responsePayload || {});
+    } else {
+      for (const field of responseFields) {
+        const val = resolvePath(responsePayload, field.key);
+        const isFileField = ['file', 'image', 'file_array'].includes(field.type);
+        const isEmptyValue =
+          val === undefined ||
+          val === null ||
+          (typeof val === 'string' && val.trim() === '') ||
+          (Array.isArray(val) && val.length === 0);
+
+        if (isEmptyValue) {
+          if (isFileField) {
+            const providerMessage =
+              responsePayload && typeof responsePayload === 'object'
+                ? responsePayload.Message || responsePayload.message
+                : '';
+            return res.status(502).json({
+              success: false,
+              code: 'MISSING_PROVIDER_DOCUMENT',
+              message:
+                providerMessage && String(providerMessage).toLowerCase() !== 'success'
+                  ? String(providerMessage)
+                  : `Provider response did not include expected document '${field.label}'.`,
+              diagnostics: {
+                correlationId,
+                durationMs: Date.now() - startedAt,
+                responseFieldNames: responsePayload && typeof responsePayload === 'object' ? Object.keys(responsePayload) : [],
+              },
+            });
+          }
+          continue;
+        }
+
+        if (['text', 'number', 'date'].includes(field.type)) {
+          setPath(mappedResult, field.key, val);
+        } else if (field.type === 'file' || field.type === 'image') {
+          try {
+            const preview = await parseTestFile(val, field.label, field.type);
+            setPath(mappedResult, field.key, preview);
+          } catch (fileErr) {
+            return res.status(502).json({
+              success: false,
+              code: 'FILE_PROCESSING_FAILED',
+              message: fileErr.message,
+            });
+          }
+        } else if (field.type === 'file_array') {
+          if (!Array.isArray(val)) {
+            return res.status(502).json({
+              success: false,
+              code: 'FILE_PROCESSING_FAILED',
+              message: `Expected array for file_array field '${field.key}'`,
+            });
+          }
+          try {
+            const previews = [];
+            for (let idx = 0; idx < val.length; idx++) {
+              const item = val[idx];
+              const fileVal =
+                typeof item === 'object' && item !== null
+                  ? item.base64 || item.url || item.value || item.data || item
+                  : item;
+              previews.push(await parseTestFile(fileVal, `${field.label} - Part ${idx + 1}`, 'file'));
+            }
+            setPath(mappedResult, field.key, previews);
+          } catch (fileErr) {
+            return res.status(502).json({
+              success: false,
+              code: 'FILE_PROCESSING_FAILED',
+              message: fileErr.message,
+            });
+          }
+        }
+      }
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Test execution succeeded',
+      data: mappedResult,
+      diagnostics: {
+        correlationId,
+        durationMs: Date.now() - startedAt,
+        method: service.method,
+        endpoint: service.endpoint,
+        responseFieldNames: responsePayload && typeof responsePayload === 'object' ? Object.keys(responsePayload) : [],
+        providerStatus: responsePayload && typeof responsePayload === 'object' ? {
+          sampleCode: responsePayload.sampleCode,
+          Message: responsePayload.Message || responsePayload.message,
+          status: responsePayload.status,
+          success: responsePayload.success,
+        } : null,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // @desc    Execute Instant Verification via NeoAPI
 // @route   POST /api/instant-services/:id/execute
 // @access  Private/Agent
@@ -360,26 +619,27 @@ exports.executeInstantService = async (req, res, next) => {
     }
 
     // 2. Validate input dynamic parameters
-    const paramsList = service.parameters || [];
-    const executionData = {};
-    for (const param of paramsList) {
-      const val = formData ? formData[param.name] : undefined;
-      if (param.required && (val === undefined || val === null || val === '')) {
-        return res.status(400).json({ success: false, message: `Field '${param.label}' is required.` });
-      }
-      if (val !== undefined && val !== null && val !== '') {
-        const trimmedVal = String(val).trim();
-        if (param.type === 'select' && param.options && param.options.length > 0) {
-          const allowedValues = param.options.map(opt => (opt && typeof opt === 'object' ? opt.value : opt));
-          if (!allowedValues.includes(trimmedVal)) {
-            return res.status(400).json({
-              success: false,
-              message: `Invalid value selected for field '${param.label}'.`
-            });
-          }
-        }
-        executionData[param.name] = trimmedVal;
-      }
+    let executionData;
+    try {
+      executionData = validateAndBuildExecutionData(service.parameters, formData);
+    } catch (valErr) {
+      return res.status(valErr.statusCode || 400).json({ success: false, message: valErr.message });
+    }
+
+    // 2.5 Prevent duplicate in-flight submissions for the same agent and service
+    const inFlight = await InstantServiceTransaction.findOne({
+      agentId: req.user.id,
+      instantServiceId: service._id,
+      status: 'pending',
+      createdAt: { $gte: new Date(Date.now() - 60000) },
+    }).lean();
+
+    if (inFlight) {
+      return res.status(409).json({
+        success: false,
+        message: 'A request for this service is already in progress. Please wait.',
+        code: 'DUPLICATE_IN_FLIGHT',
+      });
     }
 
     // 3. Perform atomic wallet balance checks and pre-deductions
@@ -407,16 +667,19 @@ exports.executeInstantService = async (req, res, next) => {
     // 5. Call secure NeoAPI backend integration layer
     let responsePayload;
     try {
-      responsePayload = await neoapiClient.executeService(service.endpoint, service.method, executionData);
-      if (responsePayload && (responsePayload.success === false || responsePayload.status === 'failed' || responsePayload.error)) {
-        throw new Error(responsePayload.message || responsePayload.error || 'API provider returned a verification failure.');
-      }
+      responsePayload = await neoapiClient.executeService(
+        service.endpoint,
+        service.method,
+        executionData,
+        { correlationId: transaction._id.toString() }
+      );
+      validateProviderBusinessResponse(responsePayload);
     } catch (apiError) {
       // 6. ROLLBACK: Refund wallet balance on NeoAPI execution failures
       await User.findByIdAndUpdate(req.user.id, { $inc: { walletBalance: service.serviceAmount } });
 
       transaction.status = 'failed';
-      transaction.errorCode = 'PROVIDER_EXECUTION_FAILED';
+      transaction.errorCode = apiError.errorCode || 'PROVIDER_EXECUTION_FAILED';
       transaction.errorMessage = apiError.message || 'API provider failed to execute request.';
       transaction.completedAt = new Date();
       await transaction.save();
@@ -435,7 +698,36 @@ exports.executeInstantService = async (req, res, next) => {
 
     for (const field of responseFields) {
       const val = resolvePath(responsePayload, field.key);
-      if (val === undefined || val === null) {
+      const isFileField = ['file', 'image', 'file_array'].includes(field.type);
+      const isEmptyValue =
+        val === undefined ||
+        val === null ||
+        (typeof val === 'string' && val.trim() === '') ||
+        (Array.isArray(val) && val.length === 0);
+
+      if (isEmptyValue) {
+        if (isFileField) {
+          await User.findByIdAndUpdate(req.user.id, { $inc: { walletBalance: service.serviceAmount } });
+
+          const providerMessage =
+            responsePayload && typeof responsePayload === 'object'
+              ? responsePayload.Message || responsePayload.message
+              : '';
+          transaction.status = 'failed';
+          transaction.errorCode = 'MISSING_PROVIDER_DOCUMENT';
+          transaction.errorMessage =
+            providerMessage && String(providerMessage).toLowerCase() !== 'success'
+              ? String(providerMessage)
+              : `Provider response did not include expected document '${field.label}'.`;
+          transaction.completedAt = new Date();
+          await transaction.save();
+
+          return res.status(502).json({
+            success: false,
+            message: transaction.errorMessage,
+            code: transaction.errorCode,
+          });
+        }
         continue;
       }
 

@@ -12,13 +12,17 @@ const logger = require('../../utils/logger');
  * @param {Object} data - Form parameters passed from agent
  * @returns {Promise<Object>} - API response
  */
-exports.executeService = async (endpoint, method = 'POST', data = {}) => {
+exports.executeService = async (endpoint, method = 'POST', data = {}, options = {}) => {
+  const startTime = Date.now();
+  const correlationId = options.correlationId || `neo-${Date.now()}`;
   const dbSettings = await Settings.findOne({ key: 'portal' })
     .select('neoapiApiKey neoapiBaseUrl')
     .lean();
 
-  const apiKey = typeof dbSettings?.neoapiApiKey === 'string' ? dbSettings.neoapiApiKey.trim() : '';
-  const baseUrl = typeof dbSettings?.neoapiBaseUrl === 'string' ? dbSettings.neoapiBaseUrl.trim() : '';
+  const apiKey = (typeof dbSettings?.neoapiApiKey === 'string' ? dbSettings.neoapiApiKey.trim() : '') ||
+    (typeof process.env.NEOAPI_API_KEY === 'string' ? process.env.NEOAPI_API_KEY.trim() : '');
+  const baseUrl = (typeof dbSettings?.neoapiBaseUrl === 'string' ? dbSettings.neoapiBaseUrl.trim() : '') ||
+    (typeof process.env.NEOAPI_BASE_URL === 'string' ? process.env.NEOAPI_BASE_URL.trim() : '');
   const isMockMode = !apiKey || apiKey === 'test_api_key' || apiKey === 'mock';
 
   // Construct absolute URL
@@ -237,6 +241,20 @@ exports.executeService = async (endpoint, method = 'POST', data = {}) => {
       };
     }
 
+    if (urlLower.includes('agri/pdf')) {
+      if (data.aadhar === '000000000000') {
+        return {
+          Message: 'Unable to fetch Agri Farmer PDF V5. The service is temporarily unavailable. Please try again later.',
+          sampleCode: '500',
+        };
+      }
+      return {
+        Message: 'Success',
+        sampleCode: '200',
+        pdf: 'data:application/pdf;base64,JVBERi0xLjQKJVRlc3QgUERGCjEgMCBvYmoKPDwgL1R5cGUgL0NhdGFsb2cgL1BhZ2VzIDIgMCBSID4+CmVuZG9iagoyIDAgb2JqCjw8IC9UeXBlIC9QYWdlcyAvS2lkcyBbIDMgMCBSIF0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWyAwIDAgNjEyIDc5MiBdID4+CmVuZG9iagp4cmVmCjAgNAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA2MCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG4gCnRyYWlsZXIKPDwgL1NpemUgNCAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKMTgwCiUlRU9GCg==',
+      };
+    }
+
     // Default mock response for other endpoints
     return {
       success: true,
@@ -250,15 +268,34 @@ exports.executeService = async (endpoint, method = 'POST', data = {}) => {
   }
 
   // Real NeoAPI call
+  let parsedUrl;
   try {
+    parsedUrl = new URL(url);
+  } catch (urlErr) {
+    const err = new Error(`Invalid NeoAPI endpoint URL configuration.`);
+    err.failureStage = 'REQUEST_CONSTRUCTION';
+    err.errorCode = 'INVALID_PROVIDER_URL';
+    throw err;
+  }
+
+  const normalizedMethod = String(method || 'POST').toUpperCase();
+  const timeoutMs = Number(process.env.NEOAPI_TIMEOUT_MS) || 45000;
+  const paramNames = Object.keys(data || {});
+
+  try {
+    const headers = {
+      Accept: 'application/json',
+      'X-API-KEY': apiKey,
+    };
+    if (normalizedMethod !== 'GET') {
+      headers['Content-Type'] = 'application/json';
+    }
+
     const config = {
-      method: method.toUpperCase(),
+      method: normalizedMethod,
       url: url,
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-KEY': apiKey,
-      },
-      timeout: 30000, // 30 seconds timeout
+      headers,
+      timeout: timeoutMs,
     };
 
     const requestData = { ...data, apikey: apiKey };
@@ -269,14 +306,88 @@ exports.executeService = async (endpoint, method = 'POST', data = {}) => {
       config.data = requestData;
     }
 
+    logger.log('[NEOAPI_DIAG] Request', {
+      correlationId,
+      hostname: parsedUrl.hostname,
+      endpointPath: parsedUrl.pathname,
+      method: normalizedMethod,
+      paramNames,
+      stateValue: data?.state ?? null,
+    });
+
     const response = await axios(config);
-    return response.data;
+    const payload = response.data;
+    const durationMs = Date.now() - startTime;
+    const pdfVal = payload && typeof payload === 'object' ? payload.pdf : undefined;
+
+    logger.log('[NEOAPI_DIAG] Response', {
+      correlationId,
+      hostname: parsedUrl.hostname,
+      endpointPath: parsedUrl.pathname,
+      httpStatus: response.status,
+      providerStatus: payload && typeof payload === 'object' ? {
+        success: payload.success,
+        status: payload.status,
+        sampleCode: payload.sampleCode,
+        code: payload.code,
+        Message: payload.Message || payload.message,
+      } : null,
+      responseFieldNames: payload && typeof payload === 'object' ? Object.keys(payload) : [],
+      pdfPresent: typeof pdfVal === 'string' && pdfVal.length > 0,
+      pdfSizeChars: typeof pdfVal === 'string' ? pdfVal.length : 0,
+      durationMs,
+    });
+
+    return payload;
   } catch (error) {
-    logger.error(`❌ NeoAPI execution failure on ${endpoint}: ${error.message}`);
+    const durationMs = Date.now() - startTime;
     if (error.response) {
-      logger.error(`NeoAPI Response Error Payload:`, error.response.data);
-      throw new Error(error.response.data?.message || `NeoAPI request failed with status code ${error.response.status}`);
+      const respData = error.response.data;
+      const providerMsg =
+        (respData && typeof respData === 'object' && (respData.Message || respData.message || respData.error)) ||
+        (typeof respData === 'string' ? respData.slice(0, 200) : '') ||
+        `NeoAPI request failed with status code ${error.response.status}`;
+
+      logger.error('[NEOAPI_DIAG] HTTP Error', {
+        correlationId,
+        hostname: parsedUrl.hostname,
+        endpointPath: parsedUrl.pathname,
+        method: normalizedMethod,
+        paramNames,
+        stateValue: data?.state ?? null,
+        httpStatus: error.response.status,
+        providerStatus: respData && typeof respData === 'object' ? {
+          sampleCode: respData.sampleCode,
+          code: respData.code,
+          status: respData.status,
+          Message: respData.Message || respData.message,
+        } : null,
+        durationMs,
+        failureStage: 'PROVIDER_HTTP_ERROR',
+      });
+
+      const err = new Error(providerMsg);
+      err.failureStage = 'PROVIDER_HTTP_ERROR';
+      err.errorCode = 'PROVIDER_HTTP_ERROR';
+      err.httpStatus = error.response.status;
+      throw err;
     }
+
+    const isTimeout = error.code === 'ECONNABORTED' || String(error.message).toLowerCase().includes('timeout');
+    logger.error('[NEOAPI_DIAG] Network/Timeout Error', {
+      correlationId,
+      hostname: parsedUrl.hostname,
+      endpointPath: parsedUrl.pathname,
+      method: normalizedMethod,
+      paramNames,
+      stateValue: data?.state ?? null,
+      durationMs,
+      failureStage: isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR',
+      errorCode: error.code || 'NETWORK_ERROR',
+    });
+
+    error.failureStage = isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR';
+    error.errorCode = isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_EXECUTION_FAILED';
     throw error;
   }
 };
