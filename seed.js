@@ -8,7 +8,6 @@ const mongoose = require('mongoose');
 const dotenv = require('dotenv');
 const bcrypt = require('bcryptjs');
 const User = require('./models/User');
-const Service = require('./models/Service');
 
 dotenv.config();
 
@@ -41,10 +40,9 @@ const seed = async () => {
     await mongoose.connect(process.env.MONGODB_URI);
     console.log('✅ MongoDB connected');
 
-    // Clear existing data
-    await User.deleteMany({});
-    await Service.deleteMany({});
-    console.log('🗑️  Cleared existing users and services');
+    // Wipe the entire database
+    await mongoose.connection.db.dropDatabase();
+    console.log('🗑️  Wiped entire database');
 
     // Hash passwords manually (bypasses pre-save hook for bulk inserts)
     const hashedUsers = await Promise.all(

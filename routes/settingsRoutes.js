@@ -1,5 +1,11 @@
 const express = require('express');
-const { getSettings, updateSettings, uploadCategoryImage } = require('../controllers/settingsController');
+const {
+  getSettings,
+  updateSettings,
+  uploadCategoryImage,
+  getStorageStats,
+  clearStorageBeforeDate,
+} = require('../controllers/settingsController');
 const { protect, optionalProtect, authorize } = require('../middleware/auth');
 const upload = require('../middleware/upload');
 
@@ -12,5 +18,7 @@ router.patch('/', protect, authorize('admin'), upload.fields([
 ]), updateSettings);
 
 router.post('/category-image', protect, authorize('admin'), upload.single('image'), uploadCategoryImage);
+router.get('/storage/stats', protect, authorize('admin'), getStorageStats);
+router.post('/storage/clear', protect, authorize('admin'), clearStorageBeforeDate);
 
 module.exports = router;

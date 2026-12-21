@@ -1,5 +1,5 @@
 const s3 = require('../config/s3');
-const { PutObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
+const { PutObjectCommand, DeleteObjectCommand, DeleteObjectsCommand, ListObjectsV2Command, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
@@ -153,6 +153,58 @@ const generateS3Key = (folder, identifier, originalName) => {
   return `${folder}/${identifier}/${base}-${uuidv4()}${ext}`;
 };
 
+const isS3Configured = () => {
+  const key = process.env.AWS_ACCESS_KEY_ID;
+  return Boolean(BUCKET_NAME && key && key !== 'YOUR_ACCESS_KEY_ID');
+};
+
+/**
+ * Lists objects under a prefix whose LastModified <= cutoffDate.
+ */
+const listObjectsOlderThan = async (prefix, cutoffDate) => {
+  if (!isS3Configured()) {
+    return { skipped: true, objects: [] };
+  }
+  const objects = [];
+  let continuationToken;
+  do {
+    const command = new ListObjectsV2Command({
+      Bucket: BUCKET_NAME,
+      Prefix: prefix,
+      ContinuationToken: continuationToken,
+    });
+    const resp = await s3.send(command);
+    for (const item of resp.Contents || []) {
+      if (item.Key && item.LastModified && new Date(item.LastModified) <= cutoffDate) {
+        objects.push({ key: item.Key, size: item.Size || 0, lastModified: item.LastModified });
+      }
+    }
+    continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  return { skipped: false, objects };
+};
+
+/**
+ * Batch deletes up to 1000 S3 objects per request.
+ */
+const deleteObjects = async (keys = []) => {
+  if (!isS3Configured() || keys.length === 0) {
+    return { deletedCount: 0 };
+  }
+  let deletedCount = 0;
+  for (let i = 0; i < keys.length; i += 1000) {
+    const chunk = keys.slice(i, i + 1000).map((Key) => ({ Key }));
+    const command = new DeleteObjectsCommand({
+      Bucket: BUCKET_NAME,
+      Delete: { Objects: chunk, Quiet: true },
+    });
+    await s3.send(command);
+    deletedCount += chunk.length;
+  }
+  return { deletedCount };
+};
+
 module.exports = {
   uploadFile,
   deleteFile,
@@ -161,4 +213,7 @@ module.exports = {
   objectExists,
   sanitizeFileName,
   generateS3Key,
+  isS3Configured,
+  listObjectsOlderThan,
+  deleteObjects,
 };

@@ -1,8 +1,35 @@
 const multer = require('multer');
 const path = require('path');
+const Settings = require('../models/Settings');
 
 // Keep in RAM buffer
 const storage = multer.memoryStorage();
+
+// Short-lived in-memory cache for maxAttachmentSizeMb (invalidated on settings update)
+let cachedLimitMb = null;
+let cacheTimestamp = 0;
+const CACHE_TTL_MS = 10000;
+
+async function getMaxAttachmentSizeMb() {
+  const now = Date.now();
+  if (cachedLimitMb !== null && now - cacheTimestamp < CACHE_TTL_MS) {
+    return cachedLimitMb;
+  }
+  try {
+    const doc = await Settings.findOne({ key: 'portal' }).select('maxAttachmentSizeMb').lean();
+    const val = Number(doc?.maxAttachmentSizeMb);
+    cachedLimitMb = Number.isFinite(val) && val >= 1 && val <= 25 ? val : 1;
+  } catch {
+    cachedLimitMb = 1;
+  }
+  cacheTimestamp = now;
+  return cachedLimitMb;
+}
+
+function clearUploadLimitCache() {
+  cachedLimitMb = null;
+  cacheTimestamp = 0;
+}
 
 // Verify binary magic numbers (signatures) for absolute security
 function verifyMagicBytes(buffer, mimetype) {
@@ -43,13 +70,50 @@ function checkFileType(file, cb) {
   cb(null, true);
 }
 
-const upload = multer({
+// Use 25MB ceiling in multer and enforce dynamic portal limit in middleware
+const baseUpload = multer({
   storage: storage,
-  limits: { fileSize: 1 * 1024 * 1024 }, // Strict 1MB limit
+  limits: { fileSize: 25 * 1024 * 1024 },
   fileFilter: function (req, file, cb) {
     checkFileType(file, cb);
   },
 });
+
+const enforceDynamicSizeLimit = async (req, res, next) => {
+  const files = req.files
+    ? (Array.isArray(req.files) ? req.files : Object.values(req.files).flat())
+    : (req.file ? [req.file] : []);
+
+  if (files.length === 0) return next();
+
+  const maxMb = await getMaxAttachmentSizeMb();
+  const maxBytes = maxMb * 1024 * 1024;
+
+  for (const file of files) {
+    if (file.size > maxBytes) {
+      return res.status(400).json({
+        success: false,
+        message: `File "${file.originalname}" exceeds the maximum attachment size limit of ${maxMb} MB.`,
+      });
+    }
+  }
+  next();
+};
+
+const wrapMulterMiddleware = (multerMiddleware) => (req, res, next) => {
+  multerMiddleware(req, res, (err) => {
+    if (err) return next(err);
+    enforceDynamicSizeLimit(req, res, next);
+  });
+};
+
+const upload = {
+  single: (fieldName) => wrapMulterMiddleware(baseUpload.single(fieldName)),
+  array: (fieldName, maxCount) => wrapMulterMiddleware(baseUpload.array(fieldName, maxCount)),
+  fields: (fields) => wrapMulterMiddleware(baseUpload.fields(fields)),
+  any: () => wrapMulterMiddleware(baseUpload.any()),
+  none: () => baseUpload.none(),
+};
 
 // Middleware helper to inspect uploaded buffers for magic bytes
 const validateBufferIntegrity = (req, res, next) => {
@@ -85,5 +149,6 @@ upload.upload = upload;
 upload.validateBufferIntegrity = validateBufferIntegrity;
 upload.cardUpload = cardUpload;
 upload.cardUpload.validateBufferIntegrity = validateBufferIntegrity;
+upload.clearUploadLimitCache = clearUploadLimitCache;
 
 module.exports = upload;

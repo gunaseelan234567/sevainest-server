@@ -42,6 +42,8 @@ const settingsSchema = new mongoose.Schema({
   // Instant Services / NeoAPI
   neoapiBaseUrl: { type: String, default: 'https://core.neoapi.io', trim: true },
   neoapiApiKey: { type: String, default: '', trim: true },
+  // Storage & Attachments
+  maxAttachmentSizeMb: { type: Number, default: 1, min: 1, max: 25 },
   // Manual Payment
   manualPaymentQR: { type: String, default: '' },
   manualPaymentQRKey: { type: String, default: '' },

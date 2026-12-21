@@ -1,5 +1,77 @@
+const fs = require('fs');
+const path = require('path');
 const Settings = require('../models/Settings');
-const { uploadFile, getSignedDownloadUrl, generateS3Key } = require('../utils/s3Storage');
+const AuditLog = require('../models/AuditLog');
+const InstantServiceFile = require('../models/InstantServiceFile');
+const uploadMiddleware = require('../middleware/upload');
+const {
+  uploadFile,
+  getSignedDownloadUrl,
+  generateS3Key,
+  listObjectsOlderThan,
+  deleteObjects,
+} = require('../utils/s3Storage');
+
+const TRANSACTIONAL_S3_PREFIXES = [
+  'applications/',
+  'instant-services/transactions/',
+  'proofs/',
+  'card-processing/',
+  'others/',
+];
+const TRANSACTIONAL_LOCAL_DIRS = ['applications', 'proofs', 'others'];
+
+function getMaxClearableDateStr() {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - 10);
+  return d.toISOString().slice(0, 10);
+}
+
+function validateAndParseCutoffDate(beforeDateStr) {
+  if (!beforeDateStr || !/^\d{4}-\d{2}-\d{2}$/.test(String(beforeDateStr).trim())) {
+    const err = new Error('Please provide a valid date in YYYY-MM-DD format.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanDate = String(beforeDateStr).trim();
+  const maxAllowed = getMaxClearableDateStr();
+  if (cleanDate > maxAllowed) {
+    const err = new Error(`Dates within the last 10 days cannot be selected. Latest selectable date is ${maxAllowed}.`);
+    err.statusCode = 400;
+    throw err;
+  }
+  const cutoffEnd = new Date(`${cleanDate}T23:59:59.999Z`);
+  if (Number.isNaN(cutoffEnd.getTime())) {
+    const err = new Error('Invalid date provided.');
+    err.statusCode = 400;
+    throw err;
+  }
+  return { cleanDate, cutoffEnd, maxAllowed };
+}
+
+function collectLocalFilesOlderThan(cutoffEnd) {
+  const uploadsRoot = path.join(__dirname, '..', 'uploads');
+  const results = [];
+  for (const dirName of TRANSACTIONAL_LOCAL_DIRS) {
+    const dirPath = path.join(uploadsRoot, dirName);
+    if (!fs.existsSync(dirPath)) continue;
+    const walk = (currentDir) => {
+      for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+        const fullPath = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          walk(fullPath);
+        } else if (entry.isFile()) {
+          const stat = fs.statSync(fullPath);
+          if (stat.mtime <= cutoffEnd) {
+            results.push({ path: fullPath, size: stat.size });
+          }
+        }
+      }
+    };
+    walk(dirPath);
+  }
+  return results;
+}
 
 // Helper: get or create the singleton
 const getOrCreate = async () => {
@@ -88,8 +160,20 @@ exports.updateSettings = async (req, res, next) => {
       'activePaymentGateway', 'razorpayKeyId', 'razorpayKeySecret',
       'cashfreeAppId', 'cashfreeSecretKey', 'cashfreeEnvironment',
       'neoapiBaseUrl', 'neoapiApiKey',
+      'maxAttachmentSizeMb',
       'manualPaymentQR', 'upiId', 'welcomeText', 'welcomeImage', 'categoryOrders'
     ];
+
+    if (req.body.maxAttachmentSizeMb !== undefined) {
+      const parsedLimit = Number(req.body.maxAttachmentSizeMb);
+      if (!Number.isFinite(parsedLimit) || parsedLimit < 1 || parsedLimit > 25) {
+        return res.status(400).json({
+          success: false,
+          message: 'Attachment upload limit must be between 1 MB and 25 MB.'
+        });
+      }
+      req.body.maxAttachmentSizeMb = Math.round(parsedLimit);
+    }
 
     if (req.body.neoapiBaseUrl !== undefined) {
       const trimmedBaseUrl = String(req.body.neoapiBaseUrl).trim();
@@ -156,6 +240,9 @@ exports.updateSettings = async (req, res, next) => {
     }
 
     await settings.save();
+    if (typeof uploadMiddleware.clearUploadLimitCache === 'function') {
+      uploadMiddleware.clearUploadLimitCache();
+    }
     const settingsObj = await formatSettingsObj(settings);
     res.status(200).json({ success: true, data: settingsObj });
   } catch (err) {
@@ -196,6 +283,161 @@ exports.uploadCategoryImage = async (req, res, next) => {
       success: true,
       imageUrl: signedUrl,
       categoryName
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// @desc    Preview storage files eligible for cleanup before a cutoff date (excluding last 10 days)
+// @route   GET /api/settings/storage/stats
+// @access  Private/Admin
+exports.getStorageStats = async (req, res, next) => {
+  try {
+    const { beforeDate } = req.query;
+    const maxAllowed = getMaxClearableDateStr();
+    const targetDate = beforeDate || maxAllowed;
+
+    let parsed;
+    try {
+      parsed = validateAndParseCutoffDate(targetDate);
+    } catch (valErr) {
+      return res.status(valErr.statusCode || 400).json({ success: false, message: valErr.message });
+    }
+
+    const localFiles = collectLocalFilesOlderThan(parsed.cutoffEnd);
+    const localBytes = localFiles.reduce((sum, f) => sum + f.size, 0);
+
+    let s3Objects = [];
+    let s3Skipped = false;
+    let s3Error = '';
+
+    for (const prefix of TRANSACTIONAL_S3_PREFIXES) {
+      try {
+        const resList = await listObjectsOlderThan(prefix, parsed.cutoffEnd);
+        if (resList.skipped) {
+          s3Skipped = true;
+          break;
+        }
+        s3Objects = s3Objects.concat(resList.objects);
+      } catch (err) {
+        s3Error = err.message;
+        break;
+      }
+    }
+
+    const s3Bytes = s3Objects.reduce((sum, o) => sum + (o.size || 0), 0);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        beforeDate: parsed.cleanDate,
+        maxClearableDate: parsed.maxAllowed,
+        localCount: localFiles.length,
+        localBytes,
+        s3Count: s3Objects.length,
+        s3Bytes,
+        s3Skipped,
+        s3Error,
+        totalCount: localFiles.length + s3Objects.length,
+        totalBytes: localBytes + s3Bytes,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// @desc    Clear transactional storage files older than/on a cutoff date (last 10 days protected)
+// @route   POST /api/settings/storage/clear
+// @access  Private/Admin
+exports.clearStorageBeforeDate = async (req, res, next) => {
+  try {
+    const { beforeDate } = req.body || {};
+    let parsed;
+    try {
+      parsed = validateAndParseCutoffDate(beforeDate);
+    } catch (valErr) {
+      return res.status(valErr.statusCode || 400).json({ success: false, message: valErr.message });
+    }
+
+    // 1. Delete local transactional files
+    const localFiles = collectLocalFilesOlderThan(parsed.cutoffEnd);
+    let localDeletedCount = 0;
+    let localFreedBytes = 0;
+    for (const file of localFiles) {
+      try {
+        fs.unlinkSync(file.path);
+        localDeletedCount += 1;
+        localFreedBytes += file.size;
+      } catch (err) {
+        console.error(`Failed to delete local file ${file.path}:`, err.message);
+      }
+    }
+
+    // 2. Delete S3 transactional objects
+    let s3Objects = [];
+    let s3Skipped = false;
+    let s3Error = '';
+    for (const prefix of TRANSACTIONAL_S3_PREFIXES) {
+      try {
+        const resList = await listObjectsOlderThan(prefix, parsed.cutoffEnd);
+        if (resList.skipped) {
+          s3Skipped = true;
+          break;
+        }
+        s3Objects = s3Objects.concat(resList.objects);
+      } catch (err) {
+        s3Error = err.message;
+        break;
+      }
+    }
+
+    let s3DeletedCount = 0;
+    let s3FreedBytes = 0;
+    if (!s3Skipped && !s3Error && s3Objects.length > 0) {
+      const keys = s3Objects.map((o) => o.key);
+      const delRes = await deleteObjects(keys);
+      s3DeletedCount = delRes.deletedCount;
+      s3FreedBytes = s3Objects.reduce((sum, o) => sum + (o.size || 0), 0);
+
+      // Remove matching InstantServiceFile records whose S3 keys were purged
+      await InstantServiceFile.deleteMany({ storageKey: { $in: keys } });
+    }
+
+    const totalDeleted = localDeletedCount + s3DeletedCount;
+    const totalFreedBytes = localFreedBytes + s3FreedBytes;
+
+    await AuditLog.create({
+      adminId: req.user.id,
+      role: req.user.role || 'admin',
+      actionType: 'delete',
+      targetCollection: 'storage',
+      targetId: parsed.cleanDate,
+      ipAddress: req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '',
+      newData: {
+        beforeDate: parsed.cleanDate,
+        localDeletedCount,
+        s3DeletedCount,
+        totalFreedBytes,
+        s3Skipped,
+      },
+    });
+
+    res.status(200).json({
+      success: true,
+      message: `Cleared ${totalDeleted} file(s) on or before ${parsed.cleanDate}.`,
+      data: {
+        beforeDate: parsed.cleanDate,
+        localDeletedCount,
+        localFreedBytes,
+        s3DeletedCount,
+        s3FreedBytes,
+        s3Skipped,
+        s3Error,
+        totalDeleted,
+        totalFreedBytes,
+      },
     });
   } catch (err) {
     next(err);
