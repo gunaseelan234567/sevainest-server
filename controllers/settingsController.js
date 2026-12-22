@@ -21,35 +21,50 @@ const TRANSACTIONAL_S3_PREFIXES = [
 ];
 const TRANSACTIONAL_LOCAL_DIRS = ['applications', 'proofs', 'others'];
 
-function getMaxClearableDateStr() {
+function getDateDaysAgoStr(days) {
   const d = new Date();
-  d.setUTCDate(d.getUTCDate() - 10);
+  d.setUTCDate(d.getUTCDate() - days);
   return d.toISOString().slice(0, 10);
 }
 
-function validateAndParseCutoffDate(beforeDateStr) {
-  if (!beforeDateStr || !/^\d{4}-\d{2}-\d{2}$/.test(String(beforeDateStr).trim())) {
-    const err = new Error('Please provide a valid date in YYYY-MM-DD format.');
+function getMaxClearableDateStr() {
+  return getDateDaysAgoStr(10);
+}
+
+function validateAndParseDateRange(startDateStr, endDateStr) {
+  const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+  if (!startDateStr || !dateRegex.test(String(startDateStr).trim()) ||
+      !endDateStr || !dateRegex.test(String(endDateStr).trim())) {
+    const err = new Error('Please provide valid Start Date and End Date in YYYY-MM-DD format.');
     err.statusCode = 400;
     throw err;
   }
-  const cleanDate = String(beforeDateStr).trim();
+  const cleanStart = String(startDateStr).trim();
+  const cleanEnd = String(endDateStr).trim();
   const maxAllowed = getMaxClearableDateStr();
-  if (cleanDate > maxAllowed) {
+
+  if (cleanStart > cleanEnd) {
+    const err = new Error('Start Date cannot be after End Date.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (cleanEnd > maxAllowed || cleanStart > maxAllowed) {
     const err = new Error(`Dates within the last 10 days cannot be selected. Latest selectable date is ${maxAllowed}.`);
     err.statusCode = 400;
     throw err;
   }
-  const cutoffEnd = new Date(`${cleanDate}T23:59:59.999Z`);
-  if (Number.isNaN(cutoffEnd.getTime())) {
-    const err = new Error('Invalid date provided.');
+
+  const rangeStart = new Date(`${cleanStart}T00:00:00.000Z`);
+  const rangeEnd = new Date(`${cleanEnd}T23:59:59.999Z`);
+  if (Number.isNaN(rangeStart.getTime()) || Number.isNaN(rangeEnd.getTime())) {
+    const err = new Error('Invalid date range provided.');
     err.statusCode = 400;
     throw err;
   }
-  return { cleanDate, cutoffEnd, maxAllowed };
+  return { cleanStart, cleanEnd, rangeStart, rangeEnd, maxAllowed };
 }
 
-function collectLocalFilesOlderThan(cutoffEnd) {
+function collectLocalFilesInRange(rangeStart, rangeEnd) {
   const uploadsRoot = path.join(__dirname, '..', 'uploads');
   const results = [];
   for (const dirName of TRANSACTIONAL_LOCAL_DIRS) {
@@ -62,7 +77,7 @@ function collectLocalFilesOlderThan(cutoffEnd) {
           walk(fullPath);
         } else if (entry.isFile()) {
           const stat = fs.statSync(fullPath);
-          if (stat.mtime <= cutoffEnd) {
+          if (stat.mtime >= rangeStart && stat.mtime <= rangeEnd) {
             results.push({ path: fullPath, size: stat.size });
           }
         }
@@ -289,23 +304,23 @@ exports.uploadCategoryImage = async (req, res, next) => {
   }
 };
 
-// @desc    Preview storage files eligible for cleanup before a cutoff date (excluding last 10 days)
+// @desc    Preview storage files eligible for cleanup within a date range (excluding last 10 days)
 // @route   GET /api/settings/storage/stats
 // @access  Private/Admin
 exports.getStorageStats = async (req, res, next) => {
   try {
-    const { beforeDate } = req.query;
     const maxAllowed = getMaxClearableDateStr();
-    const targetDate = beforeDate || maxAllowed;
+    const startDate = req.query.startDate || getDateDaysAgoStr(30);
+    const endDate = req.query.endDate || req.query.beforeDate || maxAllowed;
 
     let parsed;
     try {
-      parsed = validateAndParseCutoffDate(targetDate);
+      parsed = validateAndParseDateRange(startDate, endDate);
     } catch (valErr) {
       return res.status(valErr.statusCode || 400).json({ success: false, message: valErr.message });
     }
 
-    const localFiles = collectLocalFilesOlderThan(parsed.cutoffEnd);
+    const localFiles = collectLocalFilesInRange(parsed.rangeStart, parsed.rangeEnd);
     const localBytes = localFiles.reduce((sum, f) => sum + f.size, 0);
 
     let s3Objects = [];
@@ -314,7 +329,7 @@ exports.getStorageStats = async (req, res, next) => {
 
     for (const prefix of TRANSACTIONAL_S3_PREFIXES) {
       try {
-        const resList = await listObjectsOlderThan(prefix, parsed.cutoffEnd);
+        const resList = await listObjectsOlderThan(prefix, parsed.rangeEnd, parsed.rangeStart);
         if (resList.skipped) {
           s3Skipped = true;
           break;
@@ -331,7 +346,8 @@ exports.getStorageStats = async (req, res, next) => {
     res.status(200).json({
       success: true,
       data: {
-        beforeDate: parsed.cleanDate,
+        startDate: parsed.cleanStart,
+        endDate: parsed.cleanEnd,
         maxClearableDate: parsed.maxAllowed,
         localCount: localFiles.length,
         localBytes,
@@ -348,21 +364,21 @@ exports.getStorageStats = async (req, res, next) => {
   }
 };
 
-// @desc    Clear transactional storage files older than/on a cutoff date (last 10 days protected)
+// @desc    Clear transactional storage files within a date range (last 10 days protected)
 // @route   POST /api/settings/storage/clear
 // @access  Private/Admin
 exports.clearStorageBeforeDate = async (req, res, next) => {
   try {
-    const { beforeDate } = req.body || {};
+    const { startDate, endDate, beforeDate } = req.body || {};
     let parsed;
     try {
-      parsed = validateAndParseCutoffDate(beforeDate);
+      parsed = validateAndParseDateRange(startDate, endDate || beforeDate);
     } catch (valErr) {
       return res.status(valErr.statusCode || 400).json({ success: false, message: valErr.message });
     }
 
     // 1. Delete local transactional files
-    const localFiles = collectLocalFilesOlderThan(parsed.cutoffEnd);
+    const localFiles = collectLocalFilesInRange(parsed.rangeStart, parsed.rangeEnd);
     let localDeletedCount = 0;
     let localFreedBytes = 0;
     for (const file of localFiles) {
@@ -381,7 +397,7 @@ exports.clearStorageBeforeDate = async (req, res, next) => {
     let s3Error = '';
     for (const prefix of TRANSACTIONAL_S3_PREFIXES) {
       try {
-        const resList = await listObjectsOlderThan(prefix, parsed.cutoffEnd);
+        const resList = await listObjectsOlderThan(prefix, parsed.rangeEnd, parsed.rangeStart);
         if (resList.skipped) {
           s3Skipped = true;
           break;
@@ -413,10 +429,11 @@ exports.clearStorageBeforeDate = async (req, res, next) => {
       role: req.user.role || 'admin',
       actionType: 'delete',
       targetCollection: 'storage',
-      targetId: parsed.cleanDate,
+      targetId: `${parsed.cleanStart}_to_${parsed.cleanEnd}`,
       ipAddress: req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '',
       newData: {
-        beforeDate: parsed.cleanDate,
+        startDate: parsed.cleanStart,
+        endDate: parsed.cleanEnd,
         localDeletedCount,
         s3DeletedCount,
         totalFreedBytes,
@@ -426,9 +443,10 @@ exports.clearStorageBeforeDate = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      message: `Cleared ${totalDeleted} file(s) on or before ${parsed.cleanDate}.`,
+      message: `Cleared ${totalDeleted} file(s) from ${parsed.cleanStart} to ${parsed.cleanEnd}.`,
       data: {
-        beforeDate: parsed.cleanDate,
+        startDate: parsed.cleanStart,
+        endDate: parsed.cleanEnd,
         localDeletedCount,
         localFreedBytes,
         s3DeletedCount,

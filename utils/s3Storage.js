@@ -159,9 +159,9 @@ const isS3Configured = () => {
 };
 
 /**
- * Lists objects under a prefix whose LastModified <= cutoffDate.
+ * Lists objects under a prefix whose LastModified is within [startDate, endDate].
  */
-const listObjectsOlderThan = async (prefix, cutoffDate) => {
+const listObjectsOlderThan = async (prefix, cutoffDate, startDate = null) => {
   if (!isS3Configured()) {
     return { skipped: true, objects: [] };
   }
@@ -175,8 +175,11 @@ const listObjectsOlderThan = async (prefix, cutoffDate) => {
     });
     const resp = await s3.send(command);
     for (const item of resp.Contents || []) {
-      if (item.Key && item.LastModified && new Date(item.LastModified) <= cutoffDate) {
-        objects.push({ key: item.Key, size: item.Size || 0, lastModified: item.LastModified });
+      if (item.Key && item.LastModified) {
+        const mod = new Date(item.LastModified);
+        if (mod <= cutoffDate && (!startDate || mod >= startDate)) {
+          objects.push({ key: item.Key, size: item.Size || 0, lastModified: item.LastModified });
+        }
       }
     }
     continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
